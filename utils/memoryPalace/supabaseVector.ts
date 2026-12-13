@@ -19,6 +19,28 @@ function selectMetadata(config: RemoteVectorConfig): string {
     return metadataEnabled(config) ? ',metadata' : '';
 }
 
+/** Manual transfers can run before extraction has identified a custom domain. */
+async function metadataEnabledForTransfer(config: RemoteVectorConfig): Promise<boolean> {
+    if (metadataEnabled(config)) return true;
+    const base = new URL(config.supabaseUrl);
+    if (base.hostname.endsWith('.supabase.co')) return false;
+
+    const response = await fetch(new URL('/health', base), {
+        headers: { apikey: config.supabaseAnonKey, Authorization: `Bearer ${config.supabaseAnonKey}` },
+        redirect: 'error',
+        signal: AbortSignal.timeout(5_000),
+    });
+    if (response.status === 404 || response.status === 405) return false;
+    if (!response.ok) throw new Error(`无法确认记忆服务是否支持分类（HTTP ${response.status}）`);
+    if (!response.headers.get('Content-Type')?.includes('application/json')) return false;
+    const health = await response.json();
+    if (health?.backend !== 'cloudflare-memory-sync') return false;
+    if (!Array.isArray(health.capabilities) || !health.capabilities.includes('memory_metadata_v1')) {
+        throw new Error('请更新记忆 Worker 以支持记忆分类');
+    }
+    return true;
+}
+
 // ─── 初始化 SQL（用户需在 Supabase SQL Editor 运行一次） ──
 
 export const INIT_SQL = `
@@ -279,6 +301,7 @@ export async function upsertVectorBatch(
         model?: string;
     }[],
     onFailure?: (status?: number) => void,
+    withMetadata = metadataEnabled(config),
 ): Promise<boolean> {
     if (items.length === 0) return true;
     try {
@@ -288,7 +311,7 @@ export async function upsertVectorBatch(
                 memory_id: item.memoryId,
                 char_id: item.charId,
                 content: item.node.content,
-                ...(metadataEnabled(config) && item.node.metadata ? { metadata: item.node.metadata } : {}),
+                ...(withMetadata && item.node.metadata ? { metadata: item.node.metadata } : {}),
                 vector: `[${vecArray.join(',')}]`,
                 dimensions: item.dimensions,
                 model: item.model || null,
@@ -575,13 +598,14 @@ export async function fetchRemoteVectorsForCharacter(
 ): Promise<{ fetched: number; invalid: number }> {
     const cleanCharId = charId.trim();
     if (!cleanCharId) throw new Error('缺少角色 ID');
+    const withMetadata = await metadataEnabledForTransfer(config);
     const pageSize = 250;
     let offset = 0;
     let fetched = 0;
     let invalid = 0;
     while (true) {
         const params = new URLSearchParams({
-            select: 'memory_id,char_id,content,vector,dimensions,model,room,importance,tags,mood,valence,arousal,created_at,last_accessed_at,access_count,pinned_until,source_id,origin,archived,is_summary,event_box_id' + selectMetadata(config),
+            select: 'memory_id,char_id,content,vector,dimensions,model,room,importance,tags,mood,valence,arousal,created_at,last_accessed_at,access_count,pinned_until,source_id,origin,archived,is_summary,event_box_id' + (withMetadata ? ',metadata' : ''),
             char_id: `eq.${cleanCharId}`,
             order: 'memory_id.asc',
             limit: String(pageSize),
@@ -686,9 +710,12 @@ export async function syncLocalToRemote(
     const UPLOAD_BATCH = 20;
     onProgress?.(0, locals.length, 0, 0, 0);
 
+    let metadataSupport: Promise<boolean> | undefined;
     const upload = async (batch: typeof locals): Promise<{ synced: number; failed: number }> => {
+        const withMetadata = batch.some(item => item.node.metadata)
+            && await (metadataSupport ??= metadataEnabledForTransfer(config));
         let failureStatus: number | undefined;
-        if (await upsertVectorBatch(config, batch, status => { failureStatus = status; })) return { synced: batch.length, failed: 0 };
+        if (await upsertVectorBatch(config, batch, status => { failureStatus = status; }, withMetadata)) return { synced: batch.length, failed: 0 };
         if (!failureStatus || [401, 403, 404, 429].includes(failureStatus)) {
             throw new Error(`云端向量上传中断${failureStatus ? `（HTTP ${failureStatus}）` : '（网络连接失败）'}`);
         }

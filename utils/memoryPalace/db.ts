@@ -14,6 +14,7 @@ import { DIGEST_REPORT_KEEP, EVENT_BOX_SEAL_THRESHOLD } from './types';
 import { bm25Index } from './bm25Index';
 import { notifyMemoryNodesChanged } from './nodeChanges';
 import type { VectorIndexEntry as VectorBackupIndexEntry } from '../backupFormat';
+import type { MemoryChangeProposal } from './changeContract';
 
 // ─── Store 名称常量 ────────────────────────────────────
 
@@ -26,6 +27,77 @@ const STORE_ANTICIPATIONS  = 'anticipations';
 const STORE_EVENT_BOXES    = 'event_boxes';
 const STORE_ROOM_PLATES    = 'room_plates';
 const STORE_DIGEST_REPORTS = 'digest_reports';
+const STORE_ASSETS = 'assets';
+const localChangeKey = (charId: string) => `local_memory_changes_v1:${charId}`;
+
+async function editLocalChanges(
+    charId: string,
+    stores: string[],
+    edit: (rows: MemoryChangeProposal[], tx: IDBTransaction, save: () => void, abort: (error: Error) => void) => void,
+): Promise<void> {
+    const db = await openDB();
+    await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction([STORE_ASSETS, ...stores], 'readwrite');
+        const assets = tx.objectStore(STORE_ASSETS);
+        const id = localChangeKey(charId);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error('本机记忆建议未保存'));
+        tx.onabort = () => reject(tx.error || new Error('本机记忆建议未保存'));
+        const read = assets.get(id);
+        read.onsuccess = () => {
+            const rows: MemoryChangeProposal[] = read.result?.data || [];
+            edit(rows, tx, () => assets.put({ id, data: rows }), error => { reject(error); tx.abort(); });
+        };
+    });
+}
+
+export const LocalMemoryChangeDB = {
+    async list(charId: string): Promise<MemoryChangeProposal[]> {
+        const asset = await getByKey<{ data: MemoryChangeProposal[] }>(STORE_ASSETS, localChangeKey(charId));
+        return asset?.data || [];
+    },
+    async enqueue(charId: string, proposals: MemoryChangeProposal[]): Promise<void> {
+        await editLocalChanges(charId, [], (rows, _tx, save) => {
+            for (const proposal of proposals) {
+                const duplicate = rows.some(row => row.target_id === proposal.target_id && row.before.content === proposal.before.content
+                    && row.content === proposal.content && JSON.stringify(row.evidence) === JSON.stringify(proposal.evidence));
+                if (!duplicate) rows.push(proposal);
+            }
+            save();
+        });
+    },
+    async decide(proposal: MemoryChangeProposal, vector?: MemoryVector): Promise<void> {
+        let applied: MemoryNode | undefined;
+        await editLocalChanges(proposal.char_id, vector ? [STORE_MEMORY_NODES, STORE_MEMORY_VECTORS] : [], (rows, tx, save, abort) => {
+            const saved = rows.find(row => row.id === proposal.id);
+            const status = vector ? 'approved' : 'rejected';
+            if (saved?.status === status) return;
+            if (!saved || saved.status !== 'pending') return abort(new Error('这条本机建议已经处理或不存在'));
+            if (!vector) {
+                saved.status = status;
+                save();
+                return;
+            }
+            const nodes = tx.objectStore(STORE_MEMORY_NODES);
+            const read = nodes.get(saved.target_id);
+            read.onsuccess = () => {
+                const node: MemoryNode | undefined = read.result;
+                if (!node || node.charId !== saved.char_id || node.archived || node.content !== saved.before.content) {
+                    return abort(new Error('本机原记忆已变化，旧建议无法应用'));
+                }
+                applied = { ...node, content: saved.content, embedded: true };
+                nodes.put(applied);
+                tx.objectStore(STORE_MEMORY_VECTORS).put({ ...vector, vector: vecForStorage(vector.vector) });
+                saved.status = status;
+                save();
+            };
+        });
+        if (applied) {
+            bm25Index.onNodeSaved(applied);
+            notifyMemoryNodesChanged(applied.charId);
+        }
+    },
+};
 
 // ─── 通用辅助 ──────────────────────────────────────────
 

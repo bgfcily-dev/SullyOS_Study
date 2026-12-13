@@ -1,3 +1,5 @@
+import { handleMemorySplit, memorySplitReceiptSchema } from './memorySplit';
+import { handleMemoryClassification } from './memoryClassification';
 import { normalizeEventDate } from '../../../utils/memoryPalace/eventDate';
 /**
  * SullyOS personal memory sync backend (Cloudflare Worker + D1 + Vectorize).
@@ -165,6 +167,7 @@ async function initializeSchema(db: D1Database): Promise<void> {
     db.prepare("CREATE INDEX IF NOT EXISTS idx_memory_library_kind ON memory_vectors(json_extract(metadata_json, '$.kind'), created_at DESC, memory_id DESC)"),
     ...eventBoxRetirementSchema.map(statement => db.prepare(statement)),
     ...memoryChangesSchema.map(statement => db.prepare(statement)),
+    db.prepare(memorySplitReceiptSchema),
   ]);
 }
 
@@ -591,6 +594,11 @@ export default {
       await ensureSchema(env.DB);
       const url = new URL(request.url);
       const path = url.pathname.replace(/\/+$/, '') || '/';
+      if (path === '/memory/classification') return await handleMemoryClassification(request, env, json);
+      if (path === '/memory/split' || path === '/memory/split/replace') {
+        url.pathname = path;
+        return await handleMemorySplit(request, env, url, { publicMemory: memoryToPublic, normalize: normalizeMemory, bind: row => bindMemory(env.DB, row, true), hash: hashKey, json });
+      }
       if (path === '/memory/cognition') {
         const charId = url.searchParams.get('char_id')?.trim();
         if (!charId || charId.length > 256) return json({error:'角色 ID 无效'}, 400);
@@ -610,7 +618,7 @@ export default {
         return row ? json({...profile,revision:Number(data.revision)+1}) : json({error:'云端已有新版，请重新接收后再编辑'},409);
       }
       if (path.startsWith('/memory/change-proposals')) return await handleMemoryChanges(request, env, url, { publicMemory: memoryToPublic, normalize: normalizeMemory, bind: row => bindMemory(env.DB, row, true), hash: hashKey, json });
-      if (path === '/health') return json({ ok: true, backend: 'cloudflare-memory-sync', capabilities: ['memory_metadata_v1', 'memory_library_search_v1', 'event_box_retirement_v1', 'confirmed_memory_changes_v1'] });
+      if (path === '/health') return json({ ok: true, backend: 'cloudflare-memory-sync', capabilities: ['memory_metadata_v1', 'memory_library_search_v1', 'event_box_retirement_v1', 'confirmed_memory_changes_v1', 'memory_split_v1', 'cognition_profile_v1', 'manual_memory_classification_v1'] });
       if (path === '/memory/event-box-policy' && request.method === 'GET') {
         const charId = url.searchParams.get('char_id')?.trim();
         if (!charId) throw new InputError('char_id 是必填项');

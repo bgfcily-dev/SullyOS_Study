@@ -16,6 +16,7 @@ import { hasRelativeTime, hasMatchingRelativeSource, relativeTimeEnabled } from 
 import { getLocalDateKey } from '../localDate';
 import { buildNewMemoryMetadata, NEW_MEMORY_METADATA_RULES } from './metadata';
 import { areEventBoxesDisabled } from './eventBoxPolicy';
+import type { LocalMemoryCorrection } from './localChanges';
 
 function generateId(): string {
     return `mn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -251,7 +252,8 @@ export function buildRelatedToRule(): string {
 11. **纠正旧记忆**（corrects，可选，独立于上面的记忆条目，作为 JSON 数组的额外项）：
    仅在对话中**用户明确指出某条已有记忆记错了 / 已过时 / 不准确**时使用。识别信号：用户用"不对/不是/我说错了/已经不是了/搞错了/那是XX不是YY"之类的反驳句式，明确指向你刚才的某个说法。
    如果命中，在输出的 JSON 数组**末尾**追加一项，格式为：
-   {"correct": "O编号", "note": "新版本的事实（不带语气，简短陈述句）"}
+   {"correct": "O编号", "note": "新版本的事实（不带语气，简短陈述句）", "evidence": "用户当时纠正这件事的逐字原句"}
+   保留可核对的用户原话。只有角色回复、没有用户原话依据时，不输出纠正建议。建议须经用户确认才会生效。
    note 写"实情是什么"，不是"为什么错"。例：用户纠正"我已经搬家了，不在朝阳"→ note: "已经搬家，不再住朝阳"。
    反例（**不要**用 corrects）：
    - 仅事件后续 / 状态发展 → 用 relatedTo
@@ -392,8 +394,8 @@ export interface BufferExtractionResult {
     eventBoxHints: EventBoxHint[];
     /** 应提前摘除的便利贴 ID */
     unpinIds: string[];
-    /** 纠正：把对应已有记忆的 content 追加一行"YYYY-MM-DD 纠正：note"，并重新向量化 */
-    corrections: { targetId: string; note: string }[];
+    /** Only evidence-backed suggestions are eligible for local review. */
+    corrections: LocalMemoryCorrection[];
 }
 
 // ─── 缓冲区提取：直接从消息提取记忆，不依赖 TopicBox ───
@@ -562,16 +564,17 @@ pinDays 仅在需要置顶时才写，大多数记忆不需要。
 
         // 解析纠正指令：{ "correct": "O0", "note": "实情是..." } → 真实 ID
         // 仅在有 relatedMemories 时才有意义（O 编号必须能解析回真节点 id）
-        const corrections: { targetId: string; note: string }[] = [];
+        const corrections: LocalMemoryCorrection[] = [];
         if (hasRelated && !reviewed) {
             for (const item of parsed) {
                 if (!item || typeof item.correct !== 'string') continue;
                 const note = typeof item.note === 'string' ? item.note.trim() : '';
-                if (!note) continue;
-                const idx = parseInt(item.correct.replace(/^O/i, ''), 10);
-                if (idx >= 0 && idx < relatedMemories!.length) {
-                    corrections.push({ targetId: relatedMemories![idx].id, note });
-                }
+                const quote = typeof item.evidence === 'string' ? item.evidence.trim() : '';
+                const ref = /^O(\d+)$/i.exec(item.correct.trim());
+                if (!note || quote.length < 2 || !ref) continue;
+                const target = relatedMemories![Number(ref[1])];
+                const source = messages.find(message => message.role === 'user' && typeof message.content === 'string' && message.content.includes(quote));
+                if (target && source) corrections.push({ targetId: target.id, note, source: { role: 'user', content: source.content, quotes: [quote] } });
             }
             if (corrections.length > 0) {
                 console.log(`✏️ [Extraction] LLM 标记 ${corrections.length} 条纠正：${corrections.map(c => c.targetId.slice(0, 12) + '…').join(', ')}`);

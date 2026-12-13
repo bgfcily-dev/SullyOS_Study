@@ -11,6 +11,166 @@ function normalizeEventDate(value) {
   }
   return value;
 }
+function memoryEventDate(memory) {
+  if (memory.metadata && "event_date" in memory.metadata) return normalizeEventDate(memory.metadata.event_date);
+  return normalizeEventDate(/^\[(\d{4}(?:-\d{2}(?:-\d{2})?)?)\](?:\r?\n|$)/.exec(memory.content)?.[1]);
+}
+
+// utils/memoryPalace/metadata.ts
+function readMemoryMetadata(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? { ...value } : void 0;
+}
+function buildNewMemoryMetadata(drafts, ids) {
+  if (drafts.length !== ids.length) throw new Error("\u8BB0\u5FC6\u6761\u76EE\u4E0E ID \u6570\u91CF\u4E0D\u4E00\u81F4");
+  const result = drafts.map((draft) => {
+    const input = readMemoryMetadata(draft.metadata);
+    const rawKind = input?.kind;
+    const kind = rawKind === void 0 ? "event" : rawKind;
+    if (!["event", "reflection", "identity"].includes(kind)) throw new Error("\u8BB0\u5FC6 metadata.kind \u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u6574\u7406");
+    const metadata2 = { kind, status: "active" };
+    const eventDate = normalizeEventDate(input?.event_date) ?? memoryEventDate({ content: draft.content || "", metadata: input });
+    if (eventDate) metadata2.event_date = eventDate;
+    if (typeof input?.confidence === "number" && Number.isFinite(input.confidence) && input.confidence >= 0 && input.confidence <= 1) metadata2.confidence = input.confidence;
+    return metadata2;
+  });
+  drafts.forEach((draft, index) => {
+    if (result[index].kind !== "reflection") return;
+    const ref = readMemoryMetadata(draft.metadata)?.event_id;
+    const match = typeof ref === "string" ? /^N(\d+)$/.exec(ref) : null;
+    const target = match ? Number(match[1]) : -1;
+    if (target < 0 || target >= index || result[target]?.kind !== "event") {
+      throw new Error("\u611F\u60F3\u5FC5\u987B\u5173\u8054\u672C\u6279\u524D\u9762\u7684\u4E00\u6761\u4E8B\u5B9E\uFF08metadata.event_id \u5982 N0\uFF09\uFF0C\u8BF7\u91CD\u65B0\u6574\u7406");
+    }
+    if (result[target].current_reflection_id) throw new Error("\u540C\u4E00\u65B0\u4E8B\u4EF6\u53EA\u80FD\u751F\u6210\u4E00\u6761\u9996\u6B21\u611F\u60F3\uFF0C\u8BF7\u91CD\u65B0\u6574\u7406");
+    result[index].event_id = ids[target];
+    result[target].current_reflection_id = ids[index];
+  });
+  return result;
+}
+
+// worker/memory-sync/src/memorySplit.ts
+var memorySplitReceiptSchema = `CREATE TABLE IF NOT EXISTS memory_split_receipts (
+  version TEXT PRIMARY KEY, char_id TEXT NOT NULL, memory_id TEXT NOT NULL, vector_key TEXT
+)`;
+async function handleMemorySplit(request, env, url, svc) {
+  const body = request.method === "POST" ? await request.json() : Object.fromEntries(url.searchParams);
+  const fail = (error, status = 400) => svc.json({ error }, status);
+  const removeOriginal = url.pathname === "/memory/split/replace";
+  if (!body.char_id || !body.memory_id) return fail("\u5FC5\u987B\u6307\u5B9A\u89D2\u8272\u548C\u8BB0\u5FC6");
+  if (request.method !== "GET" && (request.method !== "POST" || body.confirmed !== true)) return fail("\u8BF7\u9010\u6761\u786E\u8BA4\u62C6\u5206");
+  const cleanOriginalVector = async (vectorKey) => {
+    if (!vectorKey) return svc.json({ ok: true, original_deleted: true });
+    try {
+      const inUse = await env.DB.prepare("SELECT 1 FROM memory_vectors WHERE vector_key=? LIMIT 1").bind(vectorKey).first();
+      if (!inUse) await env.VECTORS.deleteByIds([vectorKey]);
+      await env.DB.prepare("UPDATE memory_split_receipts SET vector_key=NULL WHERE version=?").bind(body.version).run();
+    } catch {
+      return fail("\u62C6\u5206\u7ED3\u679C\u5DF2\u4FDD\u5B58\uFF0C\u539F\u8BB0\u5FC6\u7684\u5411\u91CF\u5F85\u6E05\u7406\u3002\u518D\u6B21\u786E\u8BA4\u53EF\u91CD\u8BD5\u6E05\u7406\uFF0C\u65E0\u9700\u91CD\u65B0\u751F\u6210\u5411\u91CF\u3002", 503);
+    }
+    return svc.json({ ok: true, original_deleted: true });
+  };
+  if (removeOriginal && typeof body.version === "string") {
+    const receipt = await env.DB.prepare("SELECT vector_key FROM memory_split_receipts WHERE version=? AND char_id=? AND memory_id=?").bind(body.version, body.char_id, body.memory_id).first();
+    if (receipt) return request.method === "GET" ? svc.json({ completed: true }) : await cleanOriginalVector(receipt.vector_key);
+  }
+  const row = await env.DB.prepare("SELECT * FROM memory_vectors WHERE memory_id=? AND char_id=?").bind(body.memory_id, body.char_id).first();
+  if (!row) return fail("\u539F\u8BB0\u5FC6\u5DF2\u5220\u9664", 404);
+  const meta = JSON.parse(row.metadata_json || "{}");
+  const fingerprint = await svc.hash("split_", JSON.stringify(row));
+  if (request.method === "GET") {
+    const memory = svc.publicMemory(row);
+    delete memory.vector;
+    return svc.json({ memory, version: fingerprint });
+  }
+  if (!removeOriginal && meta.split_version === body.version) return svc.json({ ok: true });
+  if (body.version !== fingerprint) return fail("\u539F\u8BB0\u5FC6\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u5206\u6790", 409);
+  if (row.archived || row.is_summary || meta.kind) return fail("\u4EC5\u652F\u6301\u672A\u5F52\u6863\u3001\u672A\u5206\u7C7B\u7684\u666E\u901A\u65E7\u8BB0\u5FC6");
+  const drafts = body.drafts;
+  const dimensions = Number(env.VECTOR_DIMENSIONS || 1024);
+  if (!Array.isArray(drafts) || !drafts.length || drafts.length > 8 || !drafts.every((d) => d && typeof d.content === "string" && d.content.trim() && d.content.length <= 4e3 && ["event", "reflection"].includes(d.metadata?.kind) && Array.isArray(d.vector) && d.vector.length === dimensions && d.vector.every((n) => typeof n === "number" && Number.isFinite(n)))) return fail("\u62C6\u5206\u6B63\u6587\u3001\u5206\u7C7B\u6216\u5411\u91CF\u65E0\u6548");
+  const model = (v) => v.replace(/^Pro\//i, "").trim().toLowerCase();
+  if (typeof body.model !== "string" || !body.model.trim() || row.model && model(row.model) !== model(body.model)) return fail("\u8BF7\u4F7F\u7528\u4E0E\u539F\u8BB0\u5FC6\u4E00\u81F4\u7684 Embedding \u6A21\u578B");
+  const ids = drafts.map((_, i) => `${fingerprint}_${i}`);
+  let metadata2;
+  try {
+    metadata2 = buildNewMemoryMetadata(drafts, ids);
+  } catch (e) {
+    return fail(e.message);
+  }
+  const normalized = await Promise.all(drafts.map((d, i) => svc.normalize({ ...svc.publicMemory(row), memory_id: ids[i], content: d.content.trim(), metadata: { ...metadata2[i], ...!removeOriginal ? { source_memory_id: row.memory_id } : {}, review_revision: 1 }, vector: d.vector, model: body.model, dimensions, archived: false, is_summary: false, event_box_id: null, mood: metadata2[i].kind === "event" ? "neutral" : row.mood }, dimensions)));
+  for (const n of normalized) n.row.vector_key = await svc.hash("m_", crypto.randomUUID());
+  await env.VECTORS.upsert(normalized.map((n) => ({ id: n.row.vector_key, namespace: n.row.namespace_key, values: n.vector })));
+  const fields = Object.keys(row);
+  try {
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO memory_change_guards(proposal_id,valid) VALUES (?,CASE WHEN EXISTS(SELECT 1 FROM memory_vectors WHERE ${fields.map((f) => `${f} IS ?`).join(" AND ")}) THEN 1 ELSE 0 END)`).bind(fingerprint, ...fields.map((f) => row[f] ?? null)),
+      ...normalized.map((n) => svc.bind(n.row)),
+      ...removeOriginal ? [
+        env.DB.prepare("INSERT INTO memory_split_receipts(version,char_id,memory_id,vector_key) VALUES (?,?,?,?)").bind(fingerprint, row.char_id, row.memory_id, row.vector_key),
+        env.DB.prepare("DELETE FROM memory_vectors WHERE memory_id=? AND char_id=?").bind(row.memory_id, row.char_id)
+      ] : [env.DB.prepare("UPDATE memory_vectors SET archived=1,metadata_json=? WHERE memory_id=? AND char_id=?").bind(JSON.stringify({ ...meta, status: "superseded", review_revision: 1, split_version: fingerprint, replacement_ids: ids }), row.memory_id, row.char_id)],
+      env.DB.prepare("DELETE FROM memory_change_guards WHERE proposal_id=?").bind(fingerprint)
+    ]);
+  } catch {
+    await env.VECTORS.deleteByIds(normalized.map((n) => n.row.vector_key)).catch(() => {
+    });
+    return fail("\u539F\u8BB0\u5FC6\u5DF2\u53D8\u5316\u6216\u4FDD\u5B58\u5931\u8D25\uFF0C\u672A\u66FF\u6362\u539F\u8BB0\u5F55\uFF0C\u8BF7\u5237\u65B0\u91CD\u8BD5", 409);
+  }
+  return removeOriginal ? await cleanOriginalVector(row.vector_key) : svc.json({ ok: true });
+}
+
+// worker/memory-sync/src/memoryClassification.ts
+function canClassify(row, metadata2) {
+  return !row.archived && !row.is_summary && (!metadata2.status || metadata2.status === "active");
+}
+async function handleMemoryClassification(request, env, json2) {
+  if (request.method !== "POST") return json2({ error: "\u4EC5\u652F\u6301\u63D0\u4EA4\u624B\u52A8\u5206\u7C7B" }, 405);
+  const input = await request.json().catch(() => null);
+  if (!input || typeof input.char_id !== "string" || !input.char_id.trim() || input.char_id.length > 256 || typeof input.memory_id !== "string" || !input.memory_id.trim() || input.memory_id.length > 300 || typeof input.content !== "string" || typeof input.kind !== "string" || !["event", "reflection", "identity"].includes(input.kind)) {
+    return json2({ error: "\u89D2\u8272\u3001\u8BB0\u5FC6\u6216\u5206\u7C7B\u65E0\u6548" }, 400);
+  }
+  const load = (id) => env.DB.prepare("SELECT memory_id,char_id,content,archived,is_summary,metadata_json FROM memory_vectors WHERE char_id=? AND memory_id=?").bind(input.char_id, id).first();
+  const row = await load(input.memory_id);
+  if (!row) return json2({ error: "\u4E91\u7AEF\u539F\u8BB0\u5FC6\u4E0D\u5B58\u5728" }, 404);
+  const metadata2 = JSON.parse(row.metadata_json || "{}");
+  if (row.content !== input.content || !canClassify(row, metadata2)) {
+    return json2({ error: "\u539F\u8BB0\u5FC6\u5DF2\u53D8\u5316\u6216\u4E0D\u53EF\u5206\u7C7B\uFF0C\u8BF7\u91CD\u65B0\u6253\u5F00" }, 409);
+  }
+  const linkedId = input.kind === "reflection" ? input.event_id : void 0;
+  if (metadata2.kind) {
+    if (metadata2.kind === input.kind && (input.kind !== "reflection" || typeof linkedId === "string" && metadata2.event_id === linkedId)) return json2({ ok: true });
+    return json2({ error: "\u8FD9\u6761\u8BB0\u5FC6\u5DF2\u7ECF\u5206\u7C7B\uFF0C\u8BF7\u91CD\u65B0\u6253\u5F00" }, 409);
+  }
+  const updates = [{ row, metadata: { ...metadata2, kind: input.kind, status: "active" } }];
+  if (input.kind === "reflection") {
+    if (typeof linkedId !== "string" || !linkedId.trim() || linkedId.length > 300 || linkedId === row.memory_id || typeof input.event_content !== "string") {
+      return json2({ error: "\u8BF7\u4E3A\u611F\u60F3\u9009\u62E9\u540C\u4E00\u89D2\u8272\u7684\u4E00\u6761\u4E8B\u5B9E" }, 400);
+    }
+    const fact = await load(linkedId);
+    const factMetadata = JSON.parse(fact?.metadata_json || "{}");
+    if (!fact || fact.content.trim() !== input.event_content || !canClassify(fact, factMetadata) || factMetadata.kind !== "event") {
+      return json2({ error: "\u5173\u8054\u4E8B\u5B9E\u5DF2\u53D8\u5316\u6216\u4E0D\u53EF\u7528\uFF0C\u8BF7\u91CD\u65B0\u67E5\u627E" }, 409);
+    }
+    if (factMetadata.current_reflection_id) {
+      return json2({ error: "\u8FD9\u6761\u4E8B\u5B9E\u5DF2\u6709\u5F53\u524D\u611F\u60F3\uFF0C\u8BF7\u9009\u62E9\u53E6\u4E00\u6761\u4E8B\u5B9E" }, 409);
+    }
+    updates[0].metadata.event_id = fact.memory_id;
+    updates.push({ row: fact, metadata: { ...factMetadata, current_reflection_id: row.memory_id } });
+  }
+  const guardId = `classify_${crypto.randomUUID()}`;
+  const matches = "EXISTS(SELECT 1 FROM memory_vectors WHERE char_id=? AND memory_id=? AND content=? AND archived=? AND is_summary=? AND metadata_json IS ?)";
+  const values = updates.flatMap(({ row: current }) => [current.char_id, current.memory_id, current.content, current.archived, current.is_summary, current.metadata_json]);
+  try {
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO memory_change_guards(proposal_id,valid) VALUES (?,CASE WHEN ${updates.map(() => matches).join(" AND ")} THEN 1 ELSE 0 END)`).bind(guardId, ...values),
+      ...updates.map(({ row: current, metadata: next }) => env.DB.prepare("UPDATE memory_vectors SET metadata_json=? WHERE char_id=? AND memory_id=?").bind(JSON.stringify(next), current.char_id, current.memory_id)),
+      env.DB.prepare("DELETE FROM memory_change_guards WHERE proposal_id=?").bind(guardId)
+    ]);
+  } catch {
+    return json2({ error: "\u8BB0\u5FC6\u5DF2\u53D8\u5316\u6216\u5206\u7C7B\u4FDD\u5B58\u5931\u8D25\uFF0C\u8BF7\u91CD\u65B0\u6253\u5F00\u540E\u91CD\u8BD5" }, 409);
+  }
+  return json2({ ok: true });
+}
 
 // worker/memory-sync/src/eventBoxRetirement.ts
 var snapshotColumns = ["memory_id", "vector_key", "namespace_key", "char_id", "content", "vector_json", "dimensions", "model", "room", "importance", "tags_json", "mood", "valence", "arousal", "created_at", "last_accessed_at", "access_count", "pinned_until", "source_id", "origin", "archived", "is_summary", "event_box_id", "metadata_json"];
@@ -83,7 +243,13 @@ async function handleMemoryChanges(request, env, url, svc) {
   };
   const publicProposal = (row) => {
     const before2 = JSON.parse(row.before_json);
-    return { ...JSON.parse(row.draft_json), id: row.id, char_id: row.char_id, status: row.status, created_at: row.created_at, before: snapshot(before2.target), current_reflection: snapshot(before2.current) };
+    const draft2 = JSON.parse(row.draft_json);
+    const sources = JSON.parse(row.source_json);
+    const evidence_messages = sources.flatMap((source) => {
+      const quotes = draft2.evidence.filter((quote) => source.content.includes(quote));
+      return quotes.length ? [{ role: source.role, content: source.content, quotes }] : [];
+    });
+    return { ...draft2, evidence_messages, id: row.id, char_id: row.char_id, status: row.status, created_at: row.created_at, before: snapshot(before2.target), current_reflection: snapshot(before2.current) };
   };
   const fail = (error, status = 400) => svc.json({ error }, status);
   const root = "/memory/change-proposals";
@@ -270,7 +436,8 @@ async function initializeSchema(db) {
     db.prepare("CREATE INDEX IF NOT EXISTS idx_memory_library_created ON memory_vectors(created_at DESC, memory_id DESC)"),
     db.prepare("CREATE INDEX IF NOT EXISTS idx_memory_library_kind ON memory_vectors(json_extract(metadata_json, '$.kind'), created_at DESC, memory_id DESC)"),
     ...eventBoxRetirementSchema.map((statement) => db.prepare(statement)),
-    ...memoryChangesSchema.map((statement) => db.prepare(statement))
+    ...memoryChangesSchema.map((statement) => db.prepare(statement)),
+    db.prepare(memorySplitReceiptSchema)
   ]);
 }
 function authorized(request, env) {
@@ -691,6 +858,11 @@ var src_default = {
       await ensureSchema(env.DB);
       const url = new URL(request.url);
       const path = url.pathname.replace(/\/+$/, "") || "/";
+      if (path === "/memory/classification") return await handleMemoryClassification(request, env, json);
+      if (path === "/memory/split" || path === "/memory/split/replace") {
+        url.pathname = path;
+        return await handleMemorySplit(request, env, url, { publicMemory: memoryToPublic, normalize: normalizeMemory, bind: (row) => bindMemory(env.DB, row, true), hash: hashKey, json });
+      }
       if (path === "/memory/cognition") {
         const charId = url.searchParams.get("char_id")?.trim();
         if (!charId || charId.length > 256) return json({ error: "\u89D2\u8272 ID \u65E0\u6548" }, 400);
@@ -707,7 +879,7 @@ var src_default = {
         return row ? json({ ...profile, revision: Number(data.revision) + 1 }) : json({ error: "\u4E91\u7AEF\u5DF2\u6709\u65B0\u7248\uFF0C\u8BF7\u91CD\u65B0\u63A5\u6536\u540E\u518D\u7F16\u8F91" }, 409);
       }
       if (path.startsWith("/memory/change-proposals")) return await handleMemoryChanges(request, env, url, { publicMemory: memoryToPublic, normalize: normalizeMemory, bind: (row) => bindMemory(env.DB, row, true), hash: hashKey, json });
-      if (path === "/health") return json({ ok: true, backend: "cloudflare-memory-sync", capabilities: ["memory_metadata_v1", "memory_library_search_v1", "event_box_retirement_v1", "confirmed_memory_changes_v1"] });
+      if (path === "/health") return json({ ok: true, backend: "cloudflare-memory-sync", capabilities: ["memory_metadata_v1", "memory_library_search_v1", "event_box_retirement_v1", "confirmed_memory_changes_v1", "memory_split_v1", "cognition_profile_v1", "manual_memory_classification_v1"] });
       if (path === "/memory/event-box-policy" && request.method === "GET") {
         const charId = url.searchParams.get("char_id")?.trim();
         if (!charId) throw new InputError("char_id \u662F\u5FC5\u586B\u9879");

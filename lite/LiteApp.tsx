@@ -1001,7 +1001,10 @@ export function LiteApp() {
           </div>}
         </div>
       </header>
-      {cloudReady && cloudContext?.charId && <MemoryChangeNotice cloud={cloudConfig} charId={cloudContext.charId} onOpen={() => openSettings('memory')} />}
+      {cloudReady && cloudContext?.charId && <MemoryChangeNotice cloud={cloudConfig} charId={cloudContext.charId} model={embeddingConfig.model} embed={async text => {
+        if (!embeddingConfig.baseUrl || !embeddingConfig.apiKey || !embeddingConfig.model) throw new Error('请先填写完整的 Embedding API');
+        return Array.from(await getEmbedding(text, embeddingConfig));
+      }} />}
 
       <section
         className={`message-stage${chatBackground ? ' has-chat-background' : ''}${shownMessages.length === 0 ? ' is-empty' : ''}`}

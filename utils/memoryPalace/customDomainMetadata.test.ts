@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { areEventBoxesDisabled } from './eventBoxPolicy';
-import { metadataEnabled, upsertVector } from './supabaseVector';
-import { supportsMemoryChanges } from './changeClient';
+import { fetchRemoteVectorsForCharacter, metadataEnabled, syncLocalToRemote, upsertVector } from './supabaseVector';
+import { fetchMemoryChanges, supportsMemoryChanges } from './changeClient';
 
 afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); });
 describe('reviewed memory backend on custom domains', () => {
@@ -29,5 +29,46 @@ describe('reviewed memory backend on custom domains', () => {
         expect(supportsMemoryChanges(config)).toBe(false);
         expect(await areEventBoxesDisabled('c',{...config,supabaseUrl:'https://old.supabase.co'})).toBe(false);
         expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps classifications during manual receive and upload before the event box policy runs', async () => {
+        const config = { enabled: true, initialized: true, supabaseUrl: 'https://manual-memory.example', supabaseAnonKey: 'test' };
+        const metadata = { kind: 'reflection', event_id: 'event', status: 'active' };
+        const fetchMock = vi.fn(async (address: string | URL, init: RequestInit) => {
+            const url = new URL(address);
+            if (url.pathname === '/health') {
+                expect(new Headers(init.headers).get('apikey')).toBe('test');
+                return Response.json({ backend: 'cloudflare-memory-sync', capabilities: ['memory_metadata_v1'] });
+            }
+            if (init.method === 'HEAD') return new Response(null, { headers: { 'Content-Range': '*/0' } });
+            if (init.method === 'POST') return new Response(null, { status: 204 });
+            const withMetadata = url.searchParams.get('select')?.split(',').includes('metadata');
+            return Response.json([{ memory_id: 'reflection', char_id: 'c', content: '我很开心', vector: [1, 0], dimensions: 2, metadata: withMetadata ? metadata : undefined }]);
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        const onBatch = vi.fn();
+        expect(await fetchRemoteVectorsForCharacter(config, 'c', onBatch)).toEqual({ fetched: 1, invalid: 0 });
+        const [snapshot] = onBatch.mock.calls[0][0];
+        expect(snapshot.node.metadata).toEqual(metadata);
+        const result = await syncLocalToRemote(config, async () => [{ ...snapshot, memoryId: snapshot.node.id, charId: 'c' }]);
+        expect(result).toEqual({ synced: 1, failed: 0, skipped: 0 });
+        const upload = fetchMock.mock.calls.find(([, init]) => init.method === 'POST');
+        expect(JSON.parse(String(upload?.[1].body))[0].metadata).toEqual(metadata);
+    });
+
+    it('loads pending corrections on a custom domain before any chat or extraction', async () => {
+        const config = { enabled: true, initialized: true, supabaseUrl: 'https://pending-memory.example', supabaseAnonKey: 'test' };
+        const fetchMock = vi.fn(async (address: string | URL) => {
+            const url = new URL(address);
+            if (url.pathname === '/health') return Response.json({ backend: 'cloudflare-memory-sync', capabilities: ['confirmed_memory_changes_v1'] });
+            expect(url.pathname).toBe('/memory/change-proposals');
+            expect(url.searchParams.get('char_id')).toBe('c');
+            return Response.json({ proposals: [], total: 0 });
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        expect(supportsMemoryChanges(config)).toBe(false);
+        expect(await fetchMemoryChanges(config, 'c')).toEqual({ proposals: [], total: 0 });
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(supportsMemoryChanges(config)).toBe(true);
     });
 });

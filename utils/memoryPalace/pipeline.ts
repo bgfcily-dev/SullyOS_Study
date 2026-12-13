@@ -1,6 +1,7 @@
 import { readMaintenanceSettings } from './maintenanceMode';
 import { memoryEventDate } from './eventDate';
 import { areEventBoxesDisabled } from './eventBoxPolicy';
+import { queueLocalMemoryChanges, type LocalMemoryCorrection } from './localChanges';
 import { recallReviewedMemories } from './reviewedRecall';
 import { loadRangeMessageContents } from './rangeMessagePage';
 import { loadCharacterContextMessages } from '../chatContextRange';
@@ -1749,7 +1750,6 @@ interface ExtractCoreResult {
     batches: PipelineResult['batches'];
     crossTimeLinks: { newMemoryId: string; existingMemoryId: string }[];
     eventBoxHints: import('./extraction').EventBoxHint[];
-    corrections: { targetId: string; note: string }[];
 }
 
 /**
@@ -1876,7 +1876,7 @@ async function extractAndStoreMemories(
         const allMemories: import('./types').MemoryNode[] = [];
         const allCrossTimeLinks: { newMemoryId: string; existingMemoryId: string }[] = [];
         const allEventBoxHints: import('./extraction').EventBoxHint[] = [];
-        const allCorrections: { targetId: string; note: string }[] = [];
+        const allCorrections: LocalMemoryCorrection[] = [];
         const allUnpinIds = new Set<string>();
         const batchResults: PipelineResult['batches'] = [];
 
@@ -1910,12 +1910,13 @@ async function extractAndStoreMemories(
                 batches: batchResults,
                 crossTimeLinks: [],
                 eventBoxHints: [],
-                corrections: [],
             };
         }
 
         // 所有需要保留的批次均提取成功后再摘除便利贴；严格模式下避免半成功副作用。
-        for (const unpinId of await areEventBoxesDisabled(charId) ? [] : allUnpinIds) {
+        const reviewed = await areEventBoxesDisabled(charId);
+        if (!reviewed) await queueLocalMemoryChanges(charId, allCorrections);
+        for (const unpinId of reviewed ? [] : allUnpinIds) {
             const node = allCharNodes.find(n => n.id === unpinId);
             if (node) {
                 node.pinnedUntil = null;
@@ -1930,7 +1931,7 @@ async function extractAndStoreMemories(
 
         if (memories.length === 0) {
             console.warn(`🏰 [Pipeline] 所有批次共提取 0 条记忆（${toProcess.length} 条消息），不更新高水位，下次重试`);
-            return { stored: 0, skipped: 0, memories: [], batches: batchResults, crossTimeLinks: allCrossTimeLinks, eventBoxHints: allEventBoxHints, corrections: allCorrections };
+            return { stored: 0, skipped: 0, memories: [], batches: batchResults, crossTimeLinks: allCrossTimeLinks, eventBoxHints: allEventBoxHints };
         }
 
         console.log(`🏰 [Pipeline] 提取完成：${chunks.length} 批共 ${memories.length} 条记忆`);
@@ -1960,12 +1961,11 @@ async function extractAndStoreMemories(
             batches: batchResults,
             crossTimeLinks: allCrossTimeLinks,
             eventBoxHints: allEventBoxHints,
-            corrections: allCorrections,
         };
 }
 
 /**
- * 核心：记忆入库后的副作用——建链 / EventBox 绑定+压缩 / 应用纠正 / 巩固。
+ * 核心：记忆入库后的副作用——建链 / EventBox 绑定+压缩 / 巩固。
  *
  * 从 processNewMessages 抽出，自动路径与手动路径共用。每一步独立 try/catch，
  * 失败不影响已保存的记忆。
@@ -1976,7 +1976,6 @@ async function applyMemorySideEffects(
     memories: import('./types').MemoryNode[],
     crossTimeLinks: { newMemoryId: string; existingMemoryId: string }[],
     eventBoxHints: import('./extraction').EventBoxHint[],
-    corrections: { targetId: string; note: string }[],
     embeddingConfig: EmbeddingConfig,
     llmConfig: LightLLMConfig,
     userName: string,
@@ -2014,54 +2013,6 @@ async function applyMemorySideEffects(
                 await maybeCompressEventBoxes(touchedBoxIds, llmConfig, embeddingConfig, charName, userName);
             } catch (e: any) {
                 console.warn(`🗜️ [Pipeline] EventBox 压缩失败（不影响已保存记忆）: ${e.message}`);
-            }
-        }
-
-        // 10d. 应用纠正：把 LLM 标的"用户纠正了 OX"翻译成对原节点 content 的追加。
-        //     设计：不新增节点、不动 EventBox 结构、不删原内容——只在 content 末尾
-        //     追加一行"（YYYY-MM-DD 纠正：xxx）"，重新向量化即可。下次召回时 LLM
-        //     看到带纠正标签的内容会自然采用新版本。
-        //     放在压缩之后：避免刚改完 content 的节点被同轮压缩当 live 节点吞掉。
-        if (corrections.length > 0) {
-            try {
-                // 同一目标多次纠正：合并成一条多分号 note，避免追加多次
-                const merged = new Map<string, string[]>();
-                for (const c of corrections) {
-                    const arr = merged.get(c.targetId) || [];
-                    arr.push(c.note);
-                    merged.set(c.targetId, arr);
-                }
-
-                const dateStr = getLocalDateKey();
-                const toRevectorize: import('./types').MemoryNode[] = [];
-                for (const [targetId, notes] of merged) {
-                    const node = await MemoryNodeDB.getById(targetId);
-                    if (!node) {
-                        console.warn(`✏️ [Pipeline] 纠正目标 ${targetId} 已不存在，跳过`);
-                        continue;
-                    }
-                    if (node.archived) {
-                        // archived 节点不参与召回，纠正它没意义
-                        console.warn(`✏️ [Pipeline] 纠正目标 ${targetId} 已归档，跳过`);
-                        continue;
-                    }
-                    const noteText = notes.map(n => n.trim()).filter(Boolean).join('；');
-                    if (!noteText) continue;
-                    node.content = `${node.content}\n（${dateStr} 纠正：${noteText}）`;
-                    node.embedded = false; // 触发重新向量化
-                    node.lastAccessedAt = Date.now();
-                    await MemoryNodeDB.save(node);
-                    toRevectorize.push(node);
-                    console.log(`✏️ [Pipeline] 纠正应用 ${targetId}: "${noteText.slice(0, 40)}…"`);
-                }
-
-                if (toRevectorize.length > 0) {
-                    // skipDedup：内容刚改的节点必然和原向量"很像"，去重会误杀自己
-                    await vectorizeAndStore(toRevectorize, embeddingConfig, getRemoteVectorConfig(), { skipDedup: true });
-                    console.log(`✏️ [Pipeline] ${toRevectorize.length} 条纠正记忆已重新向量化`);
-                }
-            } catch (e: any) {
-                console.warn(`✏️ [Pipeline] 应用纠正失败（不影响已保存记忆）: ${e.message}`);
             }
         }
 
@@ -2266,9 +2217,9 @@ export async function processNewMessages(
             autoArchive,
         };
 
-        // 10–11. 建链 / EventBox / 纠正 / 巩固（共用 applyMemorySideEffects）
+        // 10–11. 建链 / EventBox / 巩固（共用 applyMemorySideEffects）
         await applyMemorySideEffects(
-            charId, charName, core.memories, core.crossTimeLinks, core.eventBoxHints, core.corrections,
+            charId, charName, core.memories, core.crossTimeLinks, core.eventBoxHints,
             embeddingConfig, llmConfig, userName,
         );
 
@@ -2498,7 +2449,7 @@ export async function processMessageRange(
 
         // 关键：不更新水位线、不做自动归档。只跑入库后的副作用。
         await applyMemorySideEffects(
-            charId, charName, core.memories, core.crossTimeLinks, core.eventBoxHints, core.corrections,
+            charId, charName, core.memories, core.crossTimeLinks, core.eventBoxHints,
             embeddingConfig, llmConfig, userName,
         );
 

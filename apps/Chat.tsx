@@ -52,6 +52,8 @@ import { loadChatInputPreferences, saveChatInputPreferences } from '../utils/cha
 import InstantChatRouteNotice from '../components/chat/InstantChatRouteNotice';
 import MemoryRepairPortal from '../components/chat/MemoryRepairPortal';
 import { MemoryChangeNotice } from '../components/chat/MemoryChangeReview';
+import { getEmbedding } from '../utils/memoryPalace/embedding';
+import { mirrorConfirmedMemoryChanges } from '../utils/memoryPalace/confirmedChanges';
 import FavoritesPortal from '../components/chat/VoiceFavoritesPortal';
 import {CognitionPanel} from '../utils/memoryPalace/CognitionPanel';
 import {exchange,profileKey} from '../utils/memoryPalace/cognition';
@@ -3633,8 +3635,13 @@ const Chat: React.FC = () => {
                 }
              `}</style>}
 
-             {char.memoryPalaceEnabled && remoteVectorConfig?.enabled && remoteVectorConfig.initialized && <div className="absolute top-[80px] left-3 right-3 z-[145]">
-                 <MemoryChangeNotice cloud={remoteVectorConfig} charId={char.id} onOpen={() => { try { sessionStorage.setItem('memory-change-review-char', char.id); } catch {} openApp(AppID.MemoryPalace); }} />
+             {char.memoryPalaceEnabled && <div className="absolute top-[80px] left-3 right-3 z-[145]">
+                 <MemoryChangeNotice key={char.id} cloud={remoteVectorConfig?.enabled && remoteVectorConfig.initialized ? remoteVectorConfig : undefined}
+                     charId={char.id} model={memoryPalaceConfig.embedding.model} embed={async text => {
+                         const config = memoryPalaceConfig.embedding;
+                         if (!config.baseUrl || !config.apiKey || !config.model) throw new Error('请先填写完整的 Embedding API');
+                         return Array.from(await getEmbedding(text, config));
+                     }} onApplied={mirrorConfirmedMemoryChanges} />
              </div>}
              {/* 记忆整理中 — 顶部浮动胶囊（不阻塞交互，轻量无 backdrop-filter） */}
              {memoryPalaceStatus && (

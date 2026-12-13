@@ -72,6 +72,19 @@ describe('memory extraction smart-context compatibility gate', () => {
         await expect(extractMemoriesFromBuffer(messages, 'c1', '角色', llmConfig)).resolves.toMatchObject({ memories: [] });
     });
 
+    it('accepts correction suggestions only with a verbatim quote from a user in the extracted dialogue', async () => {
+        const drafts = [
+            { correct: 'O0', note: '去了上海', evidence: '今天我和雾岚去了上海。' },
+            { correct: 'O0', note: '去了北京', evidence: '编造的原句' },
+            { correct: 'O0', note: '没有证据的建议' },
+        ];
+        mockedSafeFetchJson.mockResolvedValue({ choices: [{ message: { content: JSON.stringify(drafts) } }] } as any);
+        const result = await extractMemoriesFromBuffer(messages, 'c1', '角色', llmConfig, undefined, undefined, [{ id: 'old', room: 'living_room', content: '去了外地' }]);
+        expect(result.corrections).toEqual([{
+            targetId: 'old', note: '去了上海', source: { role: 'user', content: messages[0].content, quotes: [messages[0].content] },
+        }]);
+    });
+
     it('uses separate fact and optional linked reflection examples in the generation request', async () => {
         await extractMemoriesFromBuffer(messages, 'c1', '角色', llmConfig);
         const request = JSON.parse(String(mockedSafeFetchJson.mock.calls[0][1]?.body));

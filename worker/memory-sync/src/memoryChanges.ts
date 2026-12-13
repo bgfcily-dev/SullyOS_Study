@@ -1,4 +1,4 @@
-import { stableJson, validateChangeDraft, type ChangeMemory } from '../../../utils/memoryPalace/changeContract';
+import { stableJson, validateChangeDraft, type ChangeMemory, type MemoryChangeDraft, type MemoryChangeEvidenceMessage } from '../../../utils/memoryPalace/changeContract';
 import type { Env, MemoryRow } from './index';
 
 export const memoryChangesSchema = [
@@ -6,7 +6,7 @@ export const memoryChangesSchema = [
   `CREATE INDEX IF NOT EXISTS idx_memory_changes_pending ON memory_change_proposals(char_id,status,created_at DESC)`,
   `CREATE TABLE IF NOT EXISTS memory_change_guards (proposal_id TEXT PRIMARY KEY, valid INTEGER NOT NULL CHECK(valid = 1))`,
 ];
-interface ProposalRow { id: string; char_id: string; target_id: string; action: string; before_json: string; draft_json: string; status: string; created_at: number; result_json: string | null }
+interface ProposalRow { id: string; char_id: string; target_id: string; action: string; before_json: string; draft_json: string; source_json: string; status: string; created_at: number; result_json: string | null }
 interface Services {
   publicMemory(row: MemoryRow): Record<string, unknown>;
   normalize(input: Record<string, unknown>, dimensions: number): Promise<{ row: MemoryRow; vector: number[] }>;
@@ -27,7 +27,13 @@ export async function handleMemoryChanges(request: Request, env: Env, url: URL, 
   };
   const publicProposal = (row: ProposalRow) => {
     const before = JSON.parse(row.before_json) as { target: MemoryRow; current: MemoryRow | null };
-    return { ...JSON.parse(row.draft_json), id: row.id, char_id: row.char_id, status: row.status, created_at: row.created_at, before: snapshot(before.target), current_reflection: snapshot(before.current) };
+    const draft = JSON.parse(row.draft_json) as MemoryChangeDraft;
+    const sources = JSON.parse(row.source_json) as Array<Pick<MemoryChangeEvidenceMessage, 'role' | 'content'>>;
+    const evidence_messages = sources.flatMap(source => {
+      const quotes = draft.evidence.filter(quote => source.content.includes(quote));
+      return quotes.length ? [{ role: source.role, content: source.content, quotes }] : [];
+    });
+    return { ...draft, evidence_messages, id: row.id, char_id: row.char_id, status: row.status, created_at: row.created_at, before: snapshot(before.target), current_reflection: snapshot(before.current) };
   };
   const fail = (error: string, status = 400) => svc.json({ error }, status);
   const root = '/memory/change-proposals';

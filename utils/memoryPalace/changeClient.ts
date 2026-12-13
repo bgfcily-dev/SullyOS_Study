@@ -1,6 +1,7 @@
 import { MEMORY_CHANGE_RULES, stableJson, validateChangeDraft, type ChangeMemory, type MemoryChangeDraft, type MemoryChangeProposal } from './changeContract';
+import { areEventBoxesDisabled } from './eventBoxPolicy';
 
-export interface ChangeCloud { supabaseUrl: string; supabaseAnonKey: string }
+export interface ChangeCloud { supabaseUrl: string; supabaseAnonKey: string; enabled?: boolean; initialized?: boolean }
 import { isReviewedMemoryBackend } from './remoteBackend';
 export const MEMORY_CHANGES_UPDATED = 'memory-change-proposals-updated';
 export const supportsMemoryChanges = (cloud: ChangeCloud) => {
@@ -14,7 +15,10 @@ async function call(cloud: ChangeCloud, path: string, body?: unknown) {
     return result;
 }
 export async function fetchMemoryChanges(cloud: ChangeCloud, charId: string, offset = 0): Promise<{ proposals: MemoryChangeProposal[]; total: number }> {
-    if (!supportsMemoryChanges(cloud) || !charId) return { proposals: [], total: 0 };
+    if (!charId || !cloud.supabaseAnonKey.trim()) return { proposals: [], total: 0 };
+    if (!supportsMemoryChanges(cloud) && !(cloud.enabled && cloud.initialized && await areEventBoxesDisabled(charId, { ...cloud, enabled: true, initialized: true }))) {
+        return { proposals: [], total: 0 };
+    }
     const result = await call(cloud, `/memory/change-proposals?${new URLSearchParams({ char_id: charId, offset: String(offset) })}`);
     if (!Array.isArray(result.proposals) || !Number.isInteger(result.total) || result.total < 0) throw new Error('云端记忆建议响应无效，请更新记忆服务');
     return result;

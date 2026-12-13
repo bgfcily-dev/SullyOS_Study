@@ -9,9 +9,15 @@ export interface MemoryChangeDraft {
     target_id: string; action: 'correct_fact' | 'revise_reflection'; content: string;
     confidence?: number; mood?: string; reason: string; evidence: string[];
 }
+export interface MemoryChangeEvidenceMessage {
+    role: 'user' | 'assistant';
+    content: string;
+    quotes: string[];
+}
 export interface MemoryChangeProposal extends MemoryChangeDraft {
     id: string; char_id: string; status: 'pending' | 'approved' | 'rejected';
     before: ChangeMemory; current_reflection: ChangeMemory | null; created_at: number;
+    evidence_messages?: MemoryChangeEvidenceMessage[];
 }
 export const MEMORY_CHANGE_RULES = `检查本次新对话是否足以提出旧记忆的修改建议。你只提出建议，不能执行更新。
 输出严格 JSON 数组；没有实质变化就输出 []。最多 3 项：
